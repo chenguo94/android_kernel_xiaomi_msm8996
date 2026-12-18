@@ -1,0 +1,131 @@
+# gemini 内核 zstd 构建流水线
+# 分支：zstd-zram（基于 lineage-22.2 HEAD = 535079d，与官方 2026-12-16 nightly 同一提交）
+# 触发：push 到 zstd-zram / 手动 workflow_dispatch
+name: Build gemini kernel (zram zstd)
+on:
+  push:
+    branches: [ zstd-zram ]
+  workflow_dispatch:
+
+env:
+  # 工具链钉死在官方 2026-12-16 nightly 的 build-manifest 所用版本
+  AOSP_CLANG_REPO: platform/prebuilts/clang/host/linux-x86
+  AOSP_CLANG_SHA: 96266255abde668f1bf100bf2c47363b96b7a21e
+  GCC64_URL: https://codeload.github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9/tar.gz/5e030eafe024784a73cdf47e6936ac0dbfc763dc
+  GCC32_URL: https://codeload.github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9/tar.gz/111258a10e017f067b27e6cfcea7619d753f3309
+  MAGISK_APK_URL: https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout kernel source (zstd-zram)
+        uses: actions/checkout@v4
+        with:
+          ref: zstd-zram
+          fetch-depth: 1
+
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc jq unzip
+
+      - name: Fetch clang prebuilts (AOSP, same rev as official nightly)
+        run: |
+          curl -L --retry 3 -o clang.tar.gz \
+            "https://android.googlesource.com/${AOSP_CLANG_REPO}/+archive/${AOSP_CLANG_SHA}.tar.gz"
+          mkdir -p prebuilts/clang/host/linux-x86
+          tar -xf clang.tar.gz -C prebuilts/clang/host/linux-x86
+          rm -f clang.tar.gz
+          CLANG_DIR="$(ls -d prebuilts/clang/host/linux-x86/clang-r* | sort -V | tail -1)"
+          echo "CLANG_DIR=$CLANG_DIR" >> "$GITHUB_ENV"
+          "$CLANG_DIR/bin/clang" --version
+
+      - name: Fetch gcc 4.9 binutils (aarch64 + arm32)
+        run: |
+          extract() { # $1=url $2=tmpdir $3=finaldir $4=inner-subdir-name(optional)
+            curl -L --retry 3 -o dl.tar.gz "$1"
+            mkdir -p "$2" && tar -xf dl.tar.gz -C "$2" && rm -f dl.tar.gz
+            if [ -d "$2/bin" ]; then mv "$2" "$3";
+            elif [ -d "$2/$4/bin" ]; then mkdir -p "$(dirname "$3")" && mv "$2/$4" "$3" && rm -rf "$2";
+            else echo "unexpected layout in $2"; ls "$2"; exit 1; fi
+          }
+          extract "$GCC64_URL" tmp_gcc64 prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 aarch64-linux-android-4.9
+          extract "$GCC32_URL" tmp_gcc32 prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9 arm-linux-androideabi-4.9
+          ls prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin | head -4
+
+      - name: Configure (mi8996_defconfig + gemini.config, same as LOS kernel.mk)
+        run: |
+          set -eo pipefail
+          export PATH="$PWD/${CLANG_DIR#./}/bin:$PWD/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin:$PATH"
+          export LD_LIBRARY_PATH="$PWD/${CLANG_DIR#./}/lib64:${LD_LIBRARY_PATH:-}"
+          CROSS64="$PWD/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-"
+          CROSS32="$PWD/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-"
+          make O=out ARCH=arm64 CC="clang" \
+            CROSS_COMPILE="$CROSS64" CROSS_COMPILE_ARM32="$CROSS32" CROSS_COMPILE_COMPAT="$CROSS32" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            vendor/xiaomi/mi8996_defconfig vendor/xiaomi/gemini.config | tee build_config.log
+          echo "== zram / zstd config =="
+          grep -E "^CONFIG_(ZRAM=|ZSMALLOC=|CRYPTO_(LZO|LZ4|LZ4HC|ZSTD)=|ZSTD_(COMPRESS|DECOMPRESS)=)" out/.config || true
+          grep -q "^CONFIG_CRYPTO_ZSTD=y" out/.config || { echo "FATAL: CONFIG_CRYPTO_ZSTD is not =y"; exit 1; }
+
+      - name: Build Image.gz-dtb
+        run: |
+          set -eo pipefail
+          export PATH="$PWD/${CLANG_DIR#./}/bin:$PWD/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin:$PATH"
+          export LD_LIBRARY_PATH="$PWD/${CLANG_DIR#./}/lib64:${LD_LIBRARY_PATH:-}"
+          CROSS64="$PWD/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-"
+          CROSS32="$PWD/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9/bin/arm-linux-androideabi-"
+          make -j"$(nproc)" O=out ARCH=arm64 CC="clang" \
+            CROSS_COMPILE="$CROSS64" CROSS_COMPILE_ARM32="$CROSS32" CROSS_COMPILE_COMPAT="$CROSS32" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            Image.gz-dtb 2>&1 | tee build.log
+          ls -la out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Pack boot.img (official ramdisk + our kernel)
+        run: |
+          set -eo pipefail
+          OFFICIAL_URL="$(curl -s https://download.lineageos.org/api/v2/devices/gemini/builds \
+            | jq -r 'map(select(.version | startswith("22.2"))) | sort_by(.datetime) | last | .files[] | select(.filename=="boot.img") | .url')"
+          echo "official boot.img: $OFFICIAL_URL"
+          curl -L --retry 3 -o official-boot.img "$OFFICIAL_URL"
+          curl -L --retry 3 -o magisk.apk "$MAGISK_APK_URL"
+          unzip -j -o magisk.apk lib/x86_64/libmagiskboot.so >/dev/null && mv libmagiskboot.so magiskboot && chmod +x magiskboot
+          ./magiskboot unpack official-boot.img
+          cp out/arch/arm64/boot/Image.gz-dtb kernel
+          ./magiskboot repack official-boot.img boot-zstd.img
+          echo "== sizes =="; ls -la official-boot.img boot-zstd.img
+
+      - name: Upload artifacts (always, incl. logs on failure)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-boot-zstd
+          path: |
+            boot-zstd.img
+            out/arch/arm64/boot/Image.gz-dtb
+            out/.config
+            build_config.log
+            build.log
+          if-no-files-found: warn
+
+      - name: Publish release (public download link)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="zstd-r${{ github.run_number }}"
+          FILES=()
+          [ -f boot-zstd.img ] && FILES+=("boot-zstd.img")
+          [ -f out/arch/arm64/boot/Image.gz-dtb ] && FILES+=("out/arch/arm64/boot/Image.gz-dtb")
+          [ -f out/.config ] && FILES+=("out/.config")
+          [ -f build_config.log ] && FILES+=("build_config.log")
+          [ -f build.log ] && FILES+=("build.log")
+          [ ${#FILES[@]} -gt 0 ] || { echo "nothing to publish"; exit 0; }
+          gh release create "$TAG" "${FILES[@]}" \
+            --title "gemini kernel zram zstd (run ${{ github.run_number }})" \
+            --notes "kernel lineage-22.2 @ 535079d2 + CONFIG_CRYPTO_ZSTD=y; config = vendor/xiaomi/mi8996_defconfig + gemini.config; toolchain = official 2026-12-16 nightly manifest (AOSP clang + gcc-4.9 binutils). Flash boot-zstd.img to boot partition." || true
+# 注：部分内容可能由AI生成
