@@ -35,26 +35,37 @@ jobs:
 
       - name: Fetch clang prebuilts (AOSP, same rev as official nightly)
         run: |
-          curl -L --retry 3 -o clang.tar.gz \
-            "https://android.googlesource.com/${AOSP_CLANG_REPO}/+archive/${AOSP_CLANG_SHA}.tar.gz"
+          # +archive 端点极慢，优先 git 按 sha 裸拉取，失败再回退 +archive
           mkdir -p prebuilts/clang/host/linux-x86
-          tar -xf clang.tar.gz -C prebuilts/clang/host/linux-x86
-          rm -f clang.tar.gz
+          if git init -q clang_repo && git -C clang_repo remote add origin "https://android.googlesource.com/${AOSP_CLANG_REPO}" \
+             && git -C clang_repo fetch --depth 1 origin "${AOSP_CLANG_SHA}" \
+             && git -C clang_repo checkout -q --detach FETCH_HEAD; then
+            mv clang_repo prebuilts/clang/host/linux-x86/_repo
+            CLANG_DIR="$(ls -d prebuilts/clang/host/linux-x86/_repo/clang-r* | sort -V | tail -1)"
+            mv "$CLANG_DIR" "prebuilts/clang/host/linux-x86/$(basename "$CLANG_DIR")"
+            rm -rf prebuilts/clang/host/linux-x86/_repo
+          else
+            rm -rf clang_repo
+            curl -L --retry 3 -o clang.tar.gz \
+              "https://android.googlesource.com/${AOSP_CLANG_REPO}/+archive/${AOSP_CLANG_SHA}.tar.gz"
+            tar -xf clang.tar.gz -C prebuilts/clang/host/linux-x86
+            rm -f clang.tar.gz
+          fi
           CLANG_DIR="$(ls -d prebuilts/clang/host/linux-x86/clang-r* | sort -V | tail -1)"
           echo "CLANG_DIR=$CLANG_DIR" >> "$GITHUB_ENV"
           "$CLANG_DIR/bin/clang" --version
 
       - name: Fetch gcc 4.9 binutils (aarch64 + arm32)
         run: |
-          extract() { # $1=url $2=tmpdir $3=finaldir $4=inner-subdir-name(optional)
+          fetch() { # $1=url $2=finaldir
             curl -L --retry 3 -o dl.tar.gz "$1"
-            mkdir -p "$2" && tar -xf dl.tar.gz -C "$2" && rm -f dl.tar.gz
-            if [ -d "$2/bin" ]; then mv "$2" "$3";
-            elif [ -d "$2/$4/bin" ]; then mkdir -p "$(dirname "$3")" && mv "$2/$4" "$3" && rm -rf "$2";
-            else echo "unexpected layout in $2"; ls "$2"; exit 1; fi
+            mkdir -p "$2"
+            tar -xf dl.tar.gz -C "$2" --strip-components=1
+            rm -f dl.tar.gz
+            [ -d "$2/bin" ] || { echo "bad layout in $2"; ls "$2"; exit 1; }
           }
-          extract "$GCC64_URL" tmp_gcc64 prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 aarch64-linux-android-4.9
-          extract "$GCC32_URL" tmp_gcc32 prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9 arm-linux-androideabi-4.9
+          fetch "$GCC64_URL" prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9
+          fetch "$GCC32_URL" prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9
           ls prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin | head -4
 
       - name: Configure (mi8996_defconfig + gemini.config, same as LOS kernel.mk)
@@ -95,7 +106,14 @@ jobs:
           curl -L --retry 3 -o magisk.apk "$MAGISK_APK_URL"
           unzip -j -o magisk.apk lib/x86_64/libmagiskboot.so >/dev/null && mv libmagiskboot.so magiskboot && chmod +x magiskboot
           ./magiskboot unpack official-boot.img
-          cp out/arch/arm64/boot/Image.gz-dtb kernel
+          # magiskboot 31 会把原 boot 拆成 kernel(未压缩 Image) + kernel_dtb(裸 dtb)，
+          # repack 按原格式重压缩 —— 所以这里必须放"未压缩"镜像，防止二次 gzip
+          if [ -f kernel_dtb ]; then
+            cp out/arch/arm64/boot/Image kernel
+            cat out/arch/arm64/boot/dts/qcom/*.dtb > kernel_dtb
+          else
+            cat out/arch/arm64/boot/Image out/arch/arm64/boot/dts/qcom/*.dtb > kernel
+          fi
           ./magiskboot repack official-boot.img boot-zstd.img
           echo "== sizes =="; ls -la official-boot.img boot-zstd.img
 
